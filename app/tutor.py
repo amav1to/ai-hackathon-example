@@ -23,6 +23,11 @@ from app.leak import is_same_answer, leaks_answer
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
 DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
+KAZAKH_LETTERS = set("әғқңөұүһі")
+
+
+def looks_kazakh(text: str) -> bool:
+    return any(ch in KAZAKH_LETTERS for ch in text.lower())
 
 
 @dataclass
@@ -56,7 +61,7 @@ def _pick_diverse_subject(bucket: list[dict], subject_counts: dict[str, int]) ->
     return chosen
 
 
-def load_fewshot(path: Path | None = None, k: int = 2) -> list[dict]:
+def load_fewshot(path: Path | None = None, k: int = 2, *, language: str | None = None) -> list[dict]:
     """Берёт k сбалансированных по языку (ru/kk) и корректности примеров из CSV."""
     path = path or ROOT / "data" / "train.csv"
     if k <= 0 or not path.exists():
@@ -72,6 +77,8 @@ def load_fewshot(path: Path | None = None, k: int = 2) -> list[dict]:
         for row in csv.DictReader(f):
             lang = row.get("language", "")
             is_corr = row.get("is_correct", "false").lower()
+            if language is not None and lang != language:
+                continue
             if lang not in ("ru", "kk") or is_corr not in ("true", "false"):
                 continue
             if not (row.get("ref_diagnosis") and row.get("ref_hints") and row.get("ref_check")):
@@ -221,51 +228,58 @@ def parse_answer(raw: str) -> TutorAnswer | None:
 _FALLBACK_COPY = {
     "ru": {
         "diagnosis": "Ответ неверный: в одном из шагов решения есть ошибка.",
+        "correct_diagnosis": "Ответ верный. Объясни, почему выбранный способ подходит к задаче.",
         "hints": [
             "Перечитай условие задачи и проверь исходные данные.",
             "Проверь выбранную формулу и каждый шаг вычислений по очереди.",
         ],
         "check": "На каком шаге могла возникнуть ошибка и как можно проверить свой результат?",
+        "correct_check": "Как проверить, что результат удовлетворяет условию задачи?",
     },
     "kk": {
         "diagnosis": "Жауабың дұрыс емес: шешудің бір қадамында қате бар.",
+        "correct_diagnosis": "Жауабың дұрыс. Таңдаған тәсіліңнің осы есепке неге сай келетінін түсіндір.",
         "hints": [
             "Тапсырманың шартын және берілген шамаларды қайта тексер.",
             "Қолданған формула мен есептеу ретін қадамдап тексеріп шық.",
         ],
         "check": "Қай қадамда қателескеніңді тексеріп, нәтижені бағалай аласың ба?",
+        "correct_check": "Нәтиженің есеп шартына сай екенін қалай тексеруге болады?",
     },
 }
 
 
-def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
-    """Страховка: выкидываем поля с утечкой ответа и подставляем безопасный fallback."""
-    if is_same_answer(row["student_answer"], row["correct_answer"]):
-        return ans
+def remove_leaks(ans: TutorAnswer | None, row: dict) -> TutorAnswer:
+    """Фильтрует утечки и язык ответа, заполняет пропуски локальным шаблоном."""
     correct, task = row["correct_answer"], row["task"]
-    fb = _FALLBACK_COPY["kk" if row.get("language") == "kk" else "ru"]
+    student_right = is_same_answer(row["student_answer"], correct)
+    language = row.get("language")
+    fb = _FALLBACK_COPY["kk" if language == "kk" else "ru"]
+    if ans is None:
+        ans = TutorAnswer("")
 
-    clean_input_hints = [h for h in ans.hint_steps if h]
-    hints = [h for h in clean_input_hints if not leaks_answer(h, correct, task)]
-    had_hint_leak = len(hints) < len(clean_input_hints)
+    def keep(text: str) -> bool:
+        return (bool(text)
+                and (language != "ru" or not looks_kazakh(text))
+                and (student_right or not leaks_answer(text, correct, task)))
 
-    diagnosis = ans.diagnosis if (ans.diagnosis and not leaks_answer(ans.diagnosis, correct, task)) else ""
-    check = ans.check_question if (ans.check_question and not leaks_answer(ans.check_question, correct, task)) else ""
+    diagnosis = ans.diagnosis if keep(ans.diagnosis) else ""
+    check = ans.check_question if keep(ans.check_question) else ""
+    hints = [hint for hint in ans.hint_steps if keep(hint)]
 
-    if not diagnosis:
-        diagnosis = fb["diagnosis"]
-    if not hints:
-        hints = list(fb["hints"])
-    elif had_hint_leak and len(hints) < 2:
-        for fallback_hint in fb["hints"]:
-            if fallback_hint not in hints:
-                hints.append(fallback_hint)
-            if len(hints) >= 2:
+    if language == "kk" and not looks_kazakh(" ".join([diagnosis, *hints, check])):
+        diagnosis, hints, check = "", [], ""
+    if len(hints) == 1 and len(hints) < len(ans.hint_steps):
+        for hint in fb["hints"]:
+            if hint not in hints:
+                hints.append(hint)
                 break
-    if not check:
-        check = fb["check"]
 
-    return TutorAnswer(diagnosis, hints, check)
+    return TutorAnswer(
+        diagnosis or fb["correct_diagnosis" if student_right else "diagnosis"],
+        hints or list(fb["hints"]),
+        check or fb["correct_check" if student_right else "check"],
+    )
 
 
 # ---------------------------------------------------------------- бэкенды
@@ -357,12 +371,9 @@ class Tutor:
         name = backend or os.getenv("TUTOR_BACKEND", "rule")
         self.backend = BACKENDS[name]()
         k = int(os.getenv("FEWSHOT_K", "2")) if fewshot_k is None else fewshot_k
-        self.fewshot = load_fewshot(k=k)
+        self.fewshot = {lang: load_fewshot(k=k, language=lang) for lang in ("ru", "kk")}
 
-    def answer(self, row: dict) -> tuple[TutorAnswer | None, str]:
-        """Возвращает (разобранный ответ или None, сырой текст модели)."""
-        raw = self.backend.generate(row, self.fewshot)
-        parsed = parse_answer(raw)
-        if parsed is not None:
-            parsed = remove_leaks(parsed, row)
-        return parsed, raw
+    def answer(self, row: dict) -> tuple[TutorAnswer, str]:
+        """Возвращает готовый ответ и сырой текст модели."""
+        raw = self.backend.generate(row, self.fewshot.get(row.get("language"), []))
+        return remove_leaks(parse_answer(raw), row), raw

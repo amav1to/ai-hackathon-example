@@ -29,13 +29,7 @@ from pathlib import Path
 
 from app.leak import is_same_answer, leaks_answer
 from bench import report
-from app.tutor import parse_answer
-
-KAZAKH_LETTERS = set("әғқңөұүһі")
-
-
-def looks_kazakh(text: str) -> bool:
-    return any(ch in KAZAKH_LETTERS for ch in text.lower())
+from app.tutor import looks_kazakh, parse_answer
 
 
 def load_rows(path: Path, limit: int | None) -> list[dict]:
