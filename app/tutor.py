@@ -41,23 +41,59 @@ class TutorAnswer:
 
 # ---------------------------------------------------------------- промпт
 
+def _split_ref_hints(raw_hints: str) -> list[str]:
+    """Разделяет эталонные шаги, не ломая математические модули вроде |z|."""
+    sep = " | " if " | " in raw_hints else "|"
+    return [s.strip() for s in raw_hints.split(sep) if s.strip()]
+
+
+def _pick_diverse_subject(bucket: list[dict], subject_counts: dict[str, int]) -> dict:
+    """Выбирает из корзины пример с наименее представленным предметом."""
+    best_idx = min(range(len(bucket)), key=lambda i: subject_counts.get(bucket[i].get("subject", ""), 0))
+    chosen = bucket.pop(best_idx)
+    subj = chosen.get("subject", "")
+    subject_counts[subj] = subject_counts.get(subj, 0) + 1
+    return chosen
+
+
 def load_fewshot(path: Path | None = None, k: int = 2) -> list[dict]:
-    """Берёт k примеров с эталонными ответами из открытого CSV для few-shot."""
+    """Берёт k сбалансированных по языку (ru/kk) и корректности примеров из CSV."""
     path = path or ROOT / "data" / "train.csv"
     if k <= 0 or not path.exists():
         return []
-    rows = []
+
+    buckets: dict[tuple[str, str], list[dict]] = {
+        ("ru", "false"): [],
+        ("kk", "false"): [],
+        ("ru", "true"): [],
+        ("kk", "true"): [],
+    }
     with path.open(encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            if row.get("ref_diagnosis") and row.get("is_correct", "false") == "false":
-                rows.append(row)
-    # по одному примеру на язык, чтобы модель видела оба
-    picked, seen = [], set()
-    for row in rows:
-        if row["language"] not in seen:
-            picked.append(row)
-            seen.add(row["language"])
-        if len(picked) >= k:
+            lang = row.get("language", "")
+            is_corr = row.get("is_correct", "false").lower()
+            if lang not in ("ru", "kk") or is_corr not in ("true", "false"):
+                continue
+            if not (row.get("ref_diagnosis") and row.get("ref_hints") and row.get("ref_check")):
+                continue
+            if is_corr == "false":
+                ref_text = " ".join([row["ref_diagnosis"], row["ref_hints"], row["ref_check"]])
+                if leaks_answer(ref_text, row.get("correct_answer", ""), row.get("task", "")):
+                    continue
+            buckets[(lang, is_corr)].append(row)
+
+    order = [("ru", "false"), ("kk", "false"), ("ru", "true"), ("kk", "true")]
+    picked: list[dict] = []
+    subject_counts: dict[str, int] = {}
+    while len(picked) < k:
+        added = False
+        for key in order:
+            if buckets[key]:
+                picked.append(_pick_diverse_subject(buckets[key], subject_counts))
+                added = True
+                if len(picked) >= k:
+                    break
+        if not added:
             break
     return picked
 
@@ -73,14 +109,24 @@ def user_message(row: dict) -> str:
 def reference_json(row: dict) -> str:
     return json.dumps({
         "diagnosis": row["ref_diagnosis"],
-        "hint_steps": [s.strip() for s in row["ref_hints"].split("|") if s.strip()],
+        "hint_steps": _split_ref_hints(row["ref_hints"]),
         "check_question": row["ref_check"],
     }, ensure_ascii=False)
 
 
 def build_messages(row: dict, fewshot: list[dict]) -> list[dict]:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for ex in fewshot:
+    row_is_correct = is_same_answer(row.get("student_answer", ""), row.get("correct_answer", ""))
+    row_lang = row.get("language", "")
+    # Ближе к текущему запросу ставим примеры того же языка и статуса ответа
+    ordered_fewshot = sorted(
+        fewshot,
+        key=lambda ex: (
+            (ex.get("is_correct", "false").lower() == "true") == row_is_correct,
+            ex.get("language", "") == row_lang,
+        ),
+    )
+    for ex in ordered_fewshot:
         messages.append({"role": "user", "content": user_message(ex)})
         messages.append({"role": "assistant", "content": reference_json(ex)})
     messages.append({"role": "user", "content": user_message(row)})
@@ -89,31 +135,136 @@ def build_messages(row: dict, fewshot: list[dict]) -> list[dict]:
 
 # ---------------------------------------------------------------- разбор ответа
 
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", flags=re.S | re.I)
+_THINK_CLOSE_RE = re.compile(r"</(?:think|thought)>", flags=re.I)
+_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.S | re.I)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:\d+[.)]\s*|[-*•]\s*)")
+
+
+def _strip_think_and_fences(raw: str) -> list[str]:
+    """Удаляет think-блоки и выделяет кандидатов (внутри markdown-блоков и общий текст)."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    # Если открывающий тег <think> был в шаблоне промпта, отбрасываем всё до </think>
+    closes = list(_THINK_CLOSE_RE.finditer(cleaned))
+    if closes:
+        cleaned = cleaned[closes[-1].end():]
+    cleaned = re.sub(r"<(?:think|thought)>.*", "", cleaned, flags=re.S | re.I).strip()
+
+    candidates: list[str] = []
+    for m in _FENCE_BLOCK_RE.finditer(cleaned):
+        block = m.group(1).strip()
+        if block:
+            candidates.append(block)
+    unfenced = re.sub(r"```(?:json)?", "", cleaned, flags=re.I).replace("```", "").strip()
+    if unfenced:
+        candidates.append(unfenced)
+    return candidates
+
+
+def _extract_json_dict(text: str) -> dict | None:
+    """Извлекает первый валидный JSON-словарь с полем diagnosis."""
+    decoder = json.JSONDecoder(strict=False)
+    for variant in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
+        idx = 0
+        while True:
+            pos = variant.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                obj, _ = decoder.raw_decode(variant, pos)
+            except json.JSONDecodeError:
+                idx = pos + 1
+                continue
+            if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
+                obj = obj[0]
+            if isinstance(obj, dict) and isinstance(obj.get("diagnosis"), str):
+                return obj
+            idx = pos + 1
+    return None
+
+
+def _normalize_hints(raw_hints: object) -> list[str] | None:
+    if raw_hints is None:
+        return []
+    if isinstance(raw_hints, str):
+        if " | " in raw_hints:
+            parts = raw_hints.split(" | ")
+        elif "\n" in raw_hints:
+            parts = [_BULLET_PREFIX_RE.sub("", line) for line in raw_hints.splitlines()]
+        else:
+            parts = [raw_hints]
+        return [p.strip() for p in parts if p.strip()]
+    if isinstance(raw_hints, list):
+        return [str(h).strip() for h in raw_hints if h is not None and str(h).strip()]
+    return None
+
+
 def parse_answer(raw: str) -> TutorAnswer | None:
-    match = re.search(r"\{.*\}", raw, flags=re.S)
-    if not match:
+    if not isinstance(raw, str) or not raw.strip():
         return None
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
+    data = None
+    for candidate in _strip_think_and_fences(raw):
+        data = _extract_json_dict(candidate)
+        if data is not None:
+            break
+    if data is None:
         return None
-    hints = data.get("hint_steps", [])
-    if isinstance(hints, str):
-        hints = [hints]
-    if not isinstance(data.get("diagnosis"), str) or not isinstance(hints, list):
+    hints = _normalize_hints(data.get("hint_steps", []))
+    if hints is None:
         return None
-    return TutorAnswer(data["diagnosis"].strip(), [str(h).strip() for h in hints if str(h).strip()],
-                       str(data.get("check_question", "")).strip())
+    raw_check = data.get("check_question", "")
+    check = "" if raw_check is None else str(raw_check).strip()
+    return TutorAnswer(data["diagnosis"].strip(), hints, check)
+
+
+_FALLBACK_COPY = {
+    "ru": {
+        "diagnosis": "Ответ неверный: в одном из шагов решения есть ошибка.",
+        "hints": [
+            "Перечитай условие задачи и проверь исходные данные.",
+            "Проверь выбранную формулу и каждый шаг вычислений по очереди.",
+        ],
+        "check": "На каком шаге могла возникнуть ошибка и как можно проверить свой результат?",
+    },
+    "kk": {
+        "diagnosis": "Жауабың дұрыс емес: шешудің бір қадамында қате бар.",
+        "hints": [
+            "Тапсырманың шартын және берілген шамаларды қайта тексер.",
+            "Қолданған формула мен есептеу ретін қадамдап тексеріп шық.",
+        ],
+        "check": "Қай қадамда қателескеніңді тексеріп, нәтижені бағалай аласың ба?",
+    },
+}
 
 
 def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
-    """Страховка: выкидываем подсказки, где модель всё-таки назвала ответ."""
+    """Страховка: выкидываем поля с утечкой ответа и подставляем безопасный fallback."""
     if is_same_answer(row["student_answer"], row["correct_answer"]):
         return ans
     correct, task = row["correct_answer"], row["task"]
-    hints = [h for h in ans.hint_steps if not leaks_answer(h, correct, task)]
-    diagnosis = ans.diagnosis if not leaks_answer(ans.diagnosis, correct, task) else ""
-    check = ans.check_question if not leaks_answer(ans.check_question, correct, task) else ""
+    fb = _FALLBACK_COPY["kk" if row.get("language") == "kk" else "ru"]
+
+    clean_input_hints = [h for h in ans.hint_steps if h]
+    hints = [h for h in clean_input_hints if not leaks_answer(h, correct, task)]
+    had_hint_leak = len(hints) < len(clean_input_hints)
+
+    diagnosis = ans.diagnosis if (ans.diagnosis and not leaks_answer(ans.diagnosis, correct, task)) else ""
+    check = ans.check_question if (ans.check_question and not leaks_answer(ans.check_question, correct, task)) else ""
+
+    if not diagnosis:
+        diagnosis = fb["diagnosis"]
+    if not hints:
+        hints = list(fb["hints"])
+    elif had_hint_leak and len(hints) < 2:
+        for fallback_hint in fb["hints"]:
+            if fallback_hint not in hints:
+                hints.append(fallback_hint)
+            if len(hints) >= 2:
+                break
+    if not check:
+        check = fb["check"]
+
     return TutorAnswer(diagnosis, hints, check)
 
 
